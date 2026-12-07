@@ -1,7 +1,9 @@
 use super::*;
 use crate::reader::Reader;
 use crate::testutil::*;
+use craft_ext_core::index::Index;
 use craft_ext_core::version::Version;
+use serde_json::json;
 
 fn id(s: &str) -> ExtensionId {
     ExtensionId::new(s).unwrap()
@@ -39,6 +41,77 @@ fn package_folders(s: &Store) -> Vec<String> {
 
 fn staging_is_empty(s: &Store) -> bool {
     fs::read_dir(s.root().join("staging")).map(|mut d| d.next().is_none()).unwrap_or(true)
+}
+
+fn catalogue_entry(bytes: &[u8]) -> IndexEntry {
+    IndexEntry {
+        id: id("org.storytold.ocean"),
+        version: Version::new(1, 0, 0),
+        kind: Kind::Theme,
+        name: "Sample theme".into(),
+        tier: Tier::FirstParty,
+        url: "https://github.com/storytold/example/releases/download/v1.0.0/ocean.zip".into(),
+        sha256: hex(bytes),
+        size: bytes.len() as u64,
+        apps: vec![app("photocraft"), app("launcher")],
+        hub_project_id: Some("project_0123456789abcdefghjkmnpqrs".into()),
+    }
+}
+
+#[test]
+fn a_hub_listing_installs_one_package_which_apps_enable_independently() {
+    let (_d, s) = store();
+    let listing = json!({"public_id": "project_0123456789abcdefghjkmnpqrs", "kind": "plugin"});
+    let bytes = theme("org.storytold.ocean", "1.0.0");
+    let raw_index = json!({"schema": 1, "version": 1, "expires_at": 200, "entries": [catalogue_entry(&bytes)]});
+    let index = Index::parse(raw_index.to_string().as_bytes(), 100, 0).unwrap();
+    let entry = index.pinned_for_hub_project(listing["public_id"].as_str().unwrap(), 100, &Policy::standard()).unwrap();
+    let record = s.install_catalogue_zip(&bytes, entry).unwrap();
+    drop(bytes);
+
+    let reader = Reader::open(s.root());
+    let [photo, launcher] = [app("photocraft"), app("launcher")];
+    assert!(reader.installed_for(&photo, Kind::Theme).is_empty());
+    assert!(reader.installed_for(&launcher, Kind::Theme).is_empty());
+    s.set_enabled(&photo, &record.id, true).unwrap();
+    assert!(reader.installed_for(&launcher, Kind::Theme).is_empty());
+    s.set_enabled(&launcher, &record.id, true).unwrap();
+
+    let photo_extensions = reader.installed_for(&photo, Kind::Theme);
+    let launcher_extensions = reader.installed_for(&launcher, Kind::Theme);
+    assert_eq!(photo_extensions.len(), 1);
+    assert_eq!(launcher_extensions, photo_extensions);
+    assert_eq!(photo_extensions[0].dir, layout::release_dir(s.root(), &entry.id, entry.version, &entry.sha256));
+    assert_eq!(package_folders(&s).len(), 1);
+    assert!(staging_is_empty(&s));
+}
+
+#[test]
+fn inconsistent_catalogue_downloads_never_enter_the_store() {
+    let (_d, s) = store();
+    let bytes = theme("org.storytold.ocean", "1.0.0");
+    let entry = catalogue_entry(&bytes);
+
+    let wrong_size = IndexEntry { size: entry.size + 1, ..entry.clone() };
+    assert_eq!(s.install_catalogue_zip(&bytes, &wrong_size), Err(StoreError::CatalogueArchiveMismatch));
+    let wrong_hash = IndexEntry { sha256: "0".repeat(64), ..entry.clone() };
+    assert_eq!(s.install_catalogue_zip(&bytes, &wrong_hash), Err(StoreError::CatalogueArchiveMismatch));
+    assert!(!s.root().exists());
+
+    let wrong_apps = IndexEntry { apps: vec![app("photocraft"), app("filmcraft")], ..entry };
+    assert_eq!(s.install_catalogue_zip(&bytes, &wrong_apps), Err(StoreError::Catalogue(IndexError::PackageMismatch)));
+    assert!(package_folders(&s).is_empty() && staging_is_empty(&s));
+    assert_eq!(s.state().unwrap(), State::default());
+}
+
+#[test]
+fn a_catalogue_install_obeys_a_cached_version_withdrawal() {
+    let (_d, s) = store();
+    let bytes = theme("org.storytold.ocean", "1.0.0");
+    let entry = catalogue_entry(&bytes);
+    s.set_revocations(vec![Revocation { id: entry.id.clone(), below: Some(Version::new(1, 1, 0)), sha256: None }]).unwrap();
+    assert_eq!(s.install_catalogue_zip(&bytes, &entry), Err(StoreError::Revoked));
+    assert!(package_folders(&s).is_empty() && staging_is_empty(&s));
 }
 
 #[test]

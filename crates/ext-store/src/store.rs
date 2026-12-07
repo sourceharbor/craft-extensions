@@ -17,6 +17,7 @@ use crate::lease::{self, LeaseGuard};
 use crate::state::{Installed, KNOWN_WRITE_VERSION, Revocation, STATE_FILE, State, StateError, WRITE_VERSION};
 use crate::unpack::{Caps, UnpackError, unpack_into};
 use craft_ext_core::id::{AppId, ExtensionId};
+use craft_ext_core::index::{IndexEntry, IndexError};
 use craft_ext_core::manifest::{Kind, THEME_FILE};
 use craft_ext_core::palette::{ThemeError, ThemeFile};
 use craft_ext_core::tier::{Policy, Tier, TierError};
@@ -34,6 +35,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreError {
     Unpack(UnpackError),
+    Catalogue(IndexError),
+    CatalogueArchiveMismatch,
     Tier(TierError),
     BadTheme(ThemeError),
     State(StateError),
@@ -55,6 +58,8 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StoreError::Unpack(e) => write!(f, "{e}"),
+            StoreError::Catalogue(e) => write!(f, "{e}"),
+            StoreError::CatalogueArchiveMismatch => f.write_str("the package download has changed or is incomplete"),
             StoreError::Tier(e) => write!(f, "{e}"),
             StoreError::BadTheme(e) => write!(f, "{e}"),
             StoreError::State(e) => write!(f, "{e}"),
@@ -165,17 +170,24 @@ impl Store {
     /// Installs a package from an archive held in memory. `tier` is where the caller got it from.
     /// The package is left disabled; each app turns it on itself with `set_enabled`.
     pub fn install_zip(&self, bytes: &[u8], tier: Tier) -> Result<Installed, StoreError> {
-        self.install_zip_policy(bytes, tier, None)
+        self.install_zip_policy(bytes, tier, None, None)
     }
 
     pub fn install_version(&self, bytes: &[u8], tier: Tier, version: Version) -> Result<Installed, StoreError> {
-        self.install_zip_policy(bytes, tier, Some(version))
+        self.install_zip_policy(bytes, tier, Some(version), None)
     }
 
-    fn install_zip_policy(&self, bytes: &[u8], tier: Tier, requested: Option<Version>) -> Result<Installed, StoreError> {
+    /// Installs bytes from a pinned release. The caller authenticates the catalogue, checks its
+    /// freshness and revocations, and bounds the download by the release's declared size.
+    pub fn install_catalogue_zip(&self, bytes: &[u8], entry: &IndexEntry) -> Result<Installed, StoreError> {
+        entry.check().map_err(StoreError::Catalogue)?;
+        self.install_zip_policy(bytes, entry.tier, None, Some(entry))
+    }
+
+    fn install_zip_policy(&self, bytes: &[u8], tier: Tier, requested: Option<Version>, entry: Option<&IndexEntry>) -> Result<Installed, StoreError> {
         self.policy.admit(tier).map_err(StoreError::Tier)?;
         let staging = self.root.join("staging").join(unique_name());
-        let outcome = self.install_staged(bytes, tier, &staging, requested);
+        let outcome = self.install_staged(bytes, tier, &staging, requested, entry);
         // On success the folder was moved away and this finds nothing; on failure it removes the debris.
         let _ = fs::remove_dir_all(&staging);
         outcome
@@ -192,12 +204,28 @@ impl Store {
         self.install_zip(&bytes, tier)
     }
 
-    fn install_staged(&self, bytes: &[u8], tier: Tier, staging: &Path, requested: Option<Version>) -> Result<Installed, StoreError> {
+    fn install_staged(
+        &self,
+        bytes: &[u8],
+        tier: Tier,
+        staging: &Path,
+        requested: Option<Version>,
+        entry: Option<&IndexEntry>,
+    ) -> Result<Installed, StoreError> {
+        let archive_digest = || Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        if let Some(entry) = entry
+            && (bytes.len() as u64 != entry.size || archive_digest() != entry.sha256)
+        {
+            return Err(StoreError::CatalogueArchiveMismatch);
+        }
         let manifest = unpack_into(bytes, staging, self.caps).map_err(StoreError::Unpack)?;
         if requested.is_some_and(|v| v != manifest.version) {
             return Err(StoreError::VersionMismatch);
         }
-        let digest = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        if let Some(entry) = entry {
+            entry.check_manifest(&manifest).map_err(StoreError::Catalogue)?;
+        }
+        let digest = entry.map_or_else(archive_digest, |entry| entry.sha256.clone());
         self.policy.check_id(tier, &manifest.id).map_err(StoreError::Tier)?;
         if manifest.kind == Kind::Theme {
             let text = fs::read(staging.join(THEME_FILE)).map_err(|_| StoreError::Io)?;
@@ -214,11 +242,14 @@ impl Store {
             manifest: Some(manifest.clone()),
         };
         let current = self.state()?;
-        let revoked_digest = |state: &State| state.revocations.iter().any(|r| r.sha256.as_ref().is_some_and(|h| h.eq_ignore_ascii_case(&digest)));
+        let revoked = |state: &State| {
+            (entry.is_some() && state.is_revoked(&record))
+                || state.revocations.iter().any(|r| r.sha256.as_ref().is_some_and(|h| h.eq_ignore_ascii_case(&digest)))
+        };
         if let Some(existing) = current.find(&record.id)
             && existing.version == record.version
             && existing.sha256 == record.sha256
-            && !revoked_digest(&current)
+            && !revoked(&current)
             && layout::release_dir(&self.root, &record.id, record.version, &digest).is_dir()
         {
             return Ok(existing.clone());
@@ -227,7 +258,7 @@ impl Store {
         let mut old_dir: Option<(PathBuf, Version)> = None;
         let result = self
             .update(|state| {
-                if revoked_digest(state) {
+                if revoked(state) {
                     return Err(StoreError::Revoked);
                 }
                 if let Some(existing) = state.find(&record.id) {
