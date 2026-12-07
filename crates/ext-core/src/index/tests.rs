@@ -120,6 +120,11 @@ fn a_hub_listing_resolves_only_to_its_pinned_current_offer() {
 
     v["revoked"] = json!([{"id": v["entries"][0]["id"], "below": "2.0.0", "reason": "Withdrawn"}]);
     assert!(parse(&v).unwrap().pinned_for_hub_project(HUB_PROJECT, NOW, &policy).is_none());
+
+    v["revoked"] = json!([{"id": v["entries"][0]["id"], "sha256": HASH, "reason": "Withdrawn archive"}]);
+    assert!(parse(&v).unwrap().pinned_for_hub_project(HUB_PROJECT, NOW, &policy).is_none());
+    v["entries"][0]["sha256"] = json!("f".repeat(64));
+    assert!(parse(&v).unwrap().pinned_for_hub_project(HUB_PROJECT, NOW, &policy).is_some());
 }
 
 #[test]

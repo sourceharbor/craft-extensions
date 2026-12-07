@@ -75,7 +75,9 @@ fn a_hub_listing_installs_one_package_which_apps_enable_independently() {
     assert!(reader.installed_for(&launcher, Kind::Theme).is_empty());
     s.set_enabled(&photo, &record.id, true).unwrap();
     assert!(reader.installed_for(&launcher, Kind::Theme).is_empty());
-    s.set_enabled(&launcher, &record.id, true).unwrap();
+    assert_eq!(s.set_release_enabled(&launcher, &record.id, &"0".repeat(64), true), Err(StoreError::Catalogue(IndexError::PackageMismatch)));
+    assert!(reader.installed_for(&launcher, Kind::Theme).is_empty());
+    s.set_release_enabled(&launcher, &record.id, &entry.sha256, true).unwrap();
 
     let photo_extensions = reader.installed_for(&photo, Kind::Theme);
     let launcher_extensions = reader.installed_for(&launcher, Kind::Theme);

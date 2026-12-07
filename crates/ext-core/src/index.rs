@@ -42,6 +42,9 @@ pub struct Revocation {
     /// Revoke versions strictly below this one. Absent means every version.
     #[serde(default)]
     pub below: Option<Version>,
+    /// Withdraw only this archive, optionally in addition to the range in `below`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     pub reason: String,
 }
 
@@ -189,7 +192,7 @@ impl Index {
             }
         }
         for r in &index.revoked {
-            if validate_text(&r.reason, 200, Lines::One).is_err() {
+            if validate_text(&r.reason, 200, Lines::One).is_err() || r.sha256.as_deref().is_some_and(|hash| !is_sha256_hex(hash)) {
                 return Err(IndexError::BadRevocation);
             }
         }
@@ -208,12 +211,16 @@ impl Index {
         if self.expires_at <= now {
             return None;
         }
-        self.admitted(policy).find(|entry| entry.hub_project_id.as_deref() == Some(public_id) && !self.is_revoked(&entry.id, entry.version))
+        self.admitted(policy).find(|entry| {
+            entry.hub_project_id.as_deref() == Some(public_id)
+                && !self.is_revoked(&entry.id, entry.version)
+                && !self.revoked.iter().any(|r| r.sha256.as_deref() == Some(&entry.sha256))
+        })
     }
 
     /// True when this id and version has been withdrawn.
     pub fn is_revoked(&self, id: &ExtensionId, version: Version) -> bool {
-        self.revoked.iter().any(|r| &r.id == id && r.below.is_none_or(|limit| version < limit))
+        self.revoked.iter().any(|r| &r.id == id && r.below.map_or(r.sha256.is_none(), |limit| version < limit))
     }
 }
 

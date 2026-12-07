@@ -370,8 +370,20 @@ impl Store {
 
     /// Turns an installed extension on or off for one app. Turning a theme off also stops the app using it.
     pub fn set_enabled(&self, app: &AppId, id: &ExtensionId, on: bool) -> Result<(), StoreError> {
+        self.update_enabled(app, id, None, on)
+    }
+
+    /// Changes enablement only if the approved archive is still installed when the store lock is held.
+    pub fn set_release_enabled(&self, app: &AppId, id: &ExtensionId, sha256: &str, on: bool) -> Result<(), StoreError> {
+        self.update_enabled(app, id, Some(sha256), on)
+    }
+
+    fn update_enabled(&self, app: &AppId, id: &ExtensionId, sha256: Option<&str>, on: bool) -> Result<(), StoreError> {
         self.update(|state| {
             let existing = state.find(id).ok_or(StoreError::NotInstalled)?;
+            if sha256.is_some_and(|expected| expected != existing.sha256) {
+                return Err(StoreError::Catalogue(IndexError::PackageMismatch));
+            }
             if on && state.is_revoked(existing) {
                 return Err(StoreError::Revoked);
             }
